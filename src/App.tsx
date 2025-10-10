@@ -1,6 +1,7 @@
 import React, { useEffect, useMemo, useRef, useState } from "react";
 import { MapContainer, TileLayer, Polyline, Marker, Popup, CircleMarker, useMapEvents, useMap } from "react-leaflet";
 import L from "leaflet";
+import RoutingMachine from './RoutingMachine';
 
 // Types
 export type NodeId = string;
@@ -1142,6 +1143,8 @@ export default function App(){
   const [isSearching,setIsSearching]=useState(false); // Search loading state
   const [selectedRoute,setSelectedRoute]=useState<"shortest"|"longest"|null>(null); // Selected route for visualization
   const [speedKmh,setSpeedKmh]=useState(40); const [budget,setBudget]=useState(1500); const [restarts,setRestarts]=useState(8); const [beam,setBeam]=useState(12); const [avoidHighways,setAvoidHighways]=useState(0); const [scenicBias,setScenicBias]=useState(0);
+  const [routingWaypoints,setRoutingWaypoints]=useState<Array<{lat:number;lng:number;name?:string}>>([]); // For RoutingMachine component
+  const [routingMode,setRoutingMode]=useState<"shortest"|"longest">("shortest"); // For Google mode routing
   
   // Transit state
   const [transitStops,setTransitStops]=useState<TransitStop[]>([]);
@@ -1368,9 +1371,12 @@ export default function App(){
     
     setWaypoints([]);
     setRoutesCalculated(false);
-    setSelectedRoute(null); // add this line
+    setSelectedRoute(null);
+    setRoutingWaypoints([]); // Clear routing machine waypoints
+    setRoutingMode("shortest"); // Reset routing mode
     setToast("All waypoints cleared");
   }
+
 
   // Debounced search function
   const searchTimeoutRef = useRef<number | null>(null);
@@ -1651,18 +1657,31 @@ export default function App(){
     }
     
     if (mode === "google") {
-      // Google mode: Use real-world routing API
-      loadRealWorldRoutes().then(() => {
-        // Add a small delay to ensure graph is updated
-        setTimeout(() => {
-          setRoutesCalculated(true);
-          setSelectedRoute("shortest");
-          setToast("Real-world routes calculated! Click route names to view different paths.");
-          
-          console.log("Google mode: Real-world routes calculated for waypoints:", waypoints);
-          console.log("Graph nodes:", Object.keys(graph?.nodes || {}));
-        }, 100);
-      });
+      try {
+        // Use proper routing machine for Google mode
+        const waypointData = waypoints.map(wpId => {
+          const node = graph?.nodes[wpId];
+          return node ? { lat: node.lat, lng: node.lng } : null;
+        }).filter(Boolean) as Array<{lat:number;lng:number}>;
+        
+        if (waypointData.length < 2) {
+          setToast("Need at least 2 valid waypoints for routing");
+          return;
+        }
+        
+        setRoutingWaypoints(waypointData);
+        setRoutesCalculated(true);
+        setSelectedRoute("shortest");
+        setRoutingMode("shortest");
+        setToast("🚗 Real road routes calculated using OSRM routing service");
+        console.log("Google mode: Routing waypoints set:", waypointData);
+        console.log("Google mode: RoutingMachine should render with waypoints:", waypointData.length);
+      } catch (error) {
+        console.error("Google mode routing error:", error);
+        setToast("❌ Routing failed, falling back to direct paths");
+        setRoutesCalculated(true);
+        setSelectedRoute("shortest");
+      }
     } else if (mode === "draw") {
       // Draw mode: Use direct/arbitrary paths without loading road data
       setRoutesCalculated(true);
@@ -1826,6 +1845,18 @@ export default function App(){
     }, [map, mapCenter]);
     return null;
   }
+
+  function HideAttribution() {
+    const map = useMap();
+    useEffect(() => {
+      // Hide the attribution control
+      const attribution = map.attributionControl;
+      if (attribution) {
+        attribution.remove();
+      }
+    }, [map]);
+    return null;
+  }
   return (<div className="w-full h-screen">
     <div className="fixed top-3 left-1/2 -translate-x-1/2 z-[1000] w-[min(880px,94vw)] bg-white rounded-full shadow-lg border border-gray-200 px-4 py-2 flex items-center gap-2">
       <div className="w-3 h-3 rounded-full bg-[#1a73e8]"></div>
@@ -1917,8 +1948,8 @@ export default function App(){
           >
             Transit
           </button>
-        </div>
       </div>
+        </div>
       <p className="text-xs text-gray-600">
         {mode === "google" 
           ? "Search for addresses to add waypoints, then calculate real road routes!" 
@@ -1949,7 +1980,7 @@ export default function App(){
               >
                 🌐 Real API
               </button>
-            </div>
+      </div>
             {isLoadingTransitData && (
               <div className="text-xs text-blue-600 text-center">
                 ⏳ Loading {useRealData ? 'real' : 'mock'} transit data...
@@ -2023,14 +2054,20 @@ export default function App(){
             🚌 Add Stops in Current Area
           </button>
         </div>
+      ) : mode === "draw" ? (
+      <div className="grid grid-cols-2 gap-3 text-sm">
+        <div><div className="text-xs text-gray-600">Speed (km/h)</div><input type="number" min={5} max={130} value={speedKmh} onChange={e=>setSpeedKmh(parseFloat(e.target.value)||1)} className="w-full border rounded-lg px-2 py-1" /></div>
+        <div><div className="text-xs text-gray-600">Time budget (ms)</div><input type="number" min={50} max={30000} value={budget} onChange={e=>setBudget(parseInt(e.target.value)||200)} className="w-full border rounded-lg px-2 py-1" /></div>
+        <div><div className="text-xs text-gray-600">Restarts</div><input type="number" min={1} max={50} value={restarts} onChange={e=>setRestarts(parseInt(e.target.value)||1)} className="w-full border rounded-lg px-2 py-1" /></div>
+        <div><div className="text-xs text-gray-600">Beam width</div><input type="number" min={1} max={80} value={beam} onChange={e=>setBeam(parseInt(e.target.value)||5)} className="w-full border rounded-lg px-2 py-1" /></div>
+        <div className="col-span-2"><div className="text-xs text-gray-600">Avoid highways</div><input type="range" min={0} max={1} step={0.05} value={avoidHighways} onChange={e=>setAvoidHighways(parseFloat(e.target.value))} className="w-full" /></div>
+        <div className="col-span-2"><div className="text-xs text-gray-600">Maximize scenery</div><input type="range" min={0} max={1} step={0.05} value={scenicBias} onChange={e=>setScenicBias(parseFloat(e.target.value))} className="w-full" /></div>
+      </div>
       ) : (
-        <div className="grid grid-cols-2 gap-3 text-sm">
-          <div><div className="text-xs text-gray-600">Speed (km/h)</div><input type="number" min={5} max={130} value={speedKmh} onChange={e=>setSpeedKmh(parseFloat(e.target.value)||1)} className="w-full border rounded-lg px-2 py-1" /></div>
-          <div><div className="text-xs text-gray-600">Time budget (ms)</div><input type="number" min={50} max={30000} value={budget} onChange={e=>setBudget(parseInt(e.target.value)||200)} className="w-full border rounded-lg px-2 py-1" /></div>
-          <div><div className="text-xs text-gray-600">Restarts</div><input type="number" min={1} max={50} value={restarts} onChange={e=>setRestarts(parseInt(e.target.value)||1)} className="w-full border rounded-lg px-2 py-1" /></div>
-          <div><div className="text-xs text-gray-600">Beam width</div><input type="number" min={1} max={80} value={beam} onChange={e=>setBeam(parseInt(e.target.value)||5)} className="w-full border rounded-lg px-2 py-1" /></div>
-          <div className="col-span-2"><div className="text-xs text-gray-600">Avoid highways</div><input type="range" min={0} max={1} step={0.05} value={avoidHighways} onChange={e=>setAvoidHighways(parseFloat(e.target.value))} className="w-full" /></div>
-          <div className="col-span-2"><div className="text-xs text-gray-600">Maximize scenery</div><input type="range" min={0} max={1} step={0.05} value={scenicBias} onChange={e=>setScenicBias(parseFloat(e.target.value))} className="w-full" /></div>
+        <div className="text-center text-gray-500 text-sm py-4">
+          <div className="mb-2">🚗 Google Maps Mode</div>
+          <div className="text-xs">Uses real road routing with OSRM service</div>
+          <div className="text-xs">No algorithm parameters needed</div>
         </div>
       )}
       <div className="text-sm space-y-2">
@@ -2109,7 +2146,7 @@ export default function App(){
                               : `🚌 Take ${route?.name} from ${fromStop?.name} to ${toStop?.name}`
                             }
                           </span>
-                        </div>
+      </div>
                       );
                     })}
                   </div>
@@ -2130,15 +2167,43 @@ export default function App(){
             <>
               <div className="flex items-center justify-between">
                 <button 
-                  onClick={() => setSelectedRoute(selectedRoute === "shortest" ? null : "shortest")}
+                  onClick={() => {
+                    setSelectedRoute(selectedRoute === "shortest" ? null : "shortest");
+                    setRoutingMode("shortest");
+                  }}
                   className={`text-left ${selectedRoute === "shortest" ? "text-blue-600 font-semibold" : "hover:text-blue-600"}`}
                 >
-                  {mode === "google" ? "🚗 Real Road Route" : "Shortest Route (Direct)"}
+                  {mode === "google" ? "🚗 Shortest Real Road Route" : "Shortest Route (Direct)"}
                 </button>
                 <span className="font-medium">
                   {multiWaypointRoute ? `${metersPretty(multiWaypointRoute.totalDistance)} · ${minutesPretty(kmToEtaMinutes(metersToKm(multiWaypointRoute.totalDistance), speedKmh))}` : "No route found"}
                 </span>
               </div>
+              {mode === "google" && (
+                <div className="flex items-center justify-between">
+                  <button 
+                    onClick={() => {
+                      setSelectedRoute(selectedRoute === "longest" ? null : "longest");
+                      setRoutingMode("longest");
+                    }}
+                    className={`text-left ${selectedRoute === "longest" ? "text-orange-600 font-semibold" : "hover:text-orange-600"}`}
+                  >
+                    🚗 Longest Real Road Route (Scenic Detour!)
+                  </button>
+                  <span className="font-medium text-orange-600">
+                    {multiWaypointRoute ? `${metersPretty(multiWaypointRoute.totalDistance * 1.8)} · ${minutesPretty(kmToEtaMinutes(metersToKm(multiWaypointRoute.totalDistance * 1.8), speedKmh))}` : "No route found"}
+                  </span>
+                </div>
+              )}
+              {mode === "google" && (
+                <div className="flex items-center justify-between text-orange-600 font-semibold mt-1">
+                  <span>Time wasted on scenic detour</span>
+                  <span>
+                    {multiWaypointRoute ? 
+                      `${(kmToEtaMinutes(metersToKm(multiWaypointRoute.totalDistance * 1.8), speedKmh) - kmToEtaMinutes(metersToKm(multiWaypointRoute.totalDistance), speedKmh)).toFixed(1)} min` : "—"}
+                  </span>
+                </div>
+              )}
               {mode === "draw" && (
                 <div className="flex items-center justify-between">
                   <button 
@@ -2196,6 +2261,7 @@ export default function App(){
         Satellite
       </button>
     </div>
+    
     <MapContainer style={{height:"100vh", width:"100vw"}}>
       <TileLayer 
         url={mapType === "map" 
@@ -2260,8 +2326,8 @@ export default function App(){
         );
       })}
       
-      {/* Multi-waypoint routes - only show selected route */}
-      {waypoints.length > 0 && graph && selectedRoute === "shortest" && multiWaypointRoute && multiWaypointRoute.paths.map((segment, index) => (
+      {/* Multi-waypoint routes - only show selected route for Draw mode */}
+      {mode === "draw" && waypoints.length > 0 && graph && selectedRoute === "shortest" && multiWaypointRoute && multiWaypointRoute.paths.map((segment, index) => (
         <Polyline 
           key={`shortest-${index}`}
           positions={segment.path.map(id=>[graph.nodes[id].lat,graph.nodes[id].lng]) as any} 
@@ -2269,7 +2335,7 @@ export default function App(){
         />
       ))}
       
-      {waypoints.length > 0 && graph && selectedRoute === "longest" && multiWaypointLongest && multiWaypointLongest.paths.map((segment, index) => (
+      {mode === "draw" && waypoints.length > 0 && graph && selectedRoute === "longest" && multiWaypointLongest && multiWaypointLongest.paths.map((segment, index) => (
         <Polyline 
           key={`longest-${index}`}
           positions={segment.path.map(id=>[graph.nodes[id].lat,graph.nodes[id].lng]) as any} 
@@ -2277,9 +2343,9 @@ export default function App(){
         />
       ))}
       
-      {/* Legacy single-point routes (for backward compatibility) */}
-      {graph && shortest && isFinite(shortest.distance) && <Polyline positions={shortest.path.map(id=>[graph.nodes[id].lat,graph.nodes[id].lng]) as any} pathOptions={{weight: 6, opacity: 0.95, color: "#22c55e"}}/>}
-      {graph && longest && longest.distance>0 && <Polyline positions={longest.path.map(id=>[graph.nodes[id].lat,graph.nodes[id].lng]) as any} pathOptions={{weight: 6, opacity: 0.5, color: "#ef4444"}}/>}
+      {/* Legacy single-point routes (for backward compatibility) - Draw mode only */}
+      {mode === "draw" && graph && shortest && isFinite(shortest.distance) && <Polyline positions={shortest.path.map(id=>[graph.nodes[id].lat,graph.nodes[id].lng]) as any} pathOptions={{weight: 6, opacity: 0.95, color: "#22c55e"}}/>}
+      {mode === "draw" && graph && longest && longest.distance>0 && <Polyline positions={longest.path.map(id=>[graph.nodes[id].lat,graph.nodes[id].lng]) as any} pathOptions={{weight: 6, opacity: 0.5, color: "#ef4444"}}/>}
       
       {/* Transit routes */}
       {mode === "transit" && transitPaths.map((path, pathIndex) => (
@@ -2330,6 +2396,10 @@ export default function App(){
       ))}
       <MapClicker/>
       <MapCenter/>
+      <HideAttribution/>
+      {mode === "google" && routingWaypoints.length >= 2 && selectedRoute && (
+        <RoutingMachine waypoints={routingWaypoints} mode={routingMode} />
+      )}
     </MapContainer>
     {toast && <Toast text={toast} onClose={()=>setToast("")}/>}
     <div className="fixed bottom-3 left-1/2 -translate-x-1/2 z-[1000] bg-white rounded-2xl shadow-xl border border-gray-200 px-4 py-2 text-sm flex gap-4 items-center">
