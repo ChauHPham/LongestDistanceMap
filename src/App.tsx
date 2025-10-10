@@ -1,5 +1,5 @@
 import React, { useEffect, useMemo, useRef, useState } from "react";
-import { MapContainer, TileLayer, Polyline, Marker, Popup, CircleMarker, useMapEvents } from "react-leaflet";
+import { MapContainer, TileLayer, Polyline, Marker, Popup, CircleMarker, useMapEvents, useMap } from "react-leaflet";
 import L from "leaflet";
 
 // Types
@@ -101,6 +101,117 @@ function longestPathHeuristic(graph:Graph,start:NodeId,goal:NodeId,opts:LongPath
   return best;
 }
 
+// Longest path on a DAG (exact) using topological sort + DP
+function buildDirectedAdjacency(graph: Graph): Record<NodeId, GraphEdge[]> {
+  const adj: Record<NodeId, GraphEdge[]> = {};
+  for (const id in graph.nodes) adj[id] = [];
+  for (const u in graph.adj) {
+    for (const e of graph.adj[u]) {
+      if (e.directed) {
+        if (!adj[e.from]) adj[e.from] = [];
+        adj[e.from].push(e);
+      }
+    }
+  }
+  return adj;
+}
+
+function ensureDAGFromUndirected(graph: Graph): Record<NodeId, GraphEdge[]> {
+  // Create a DAG by orienting edges to encourage longer paths
+  // Sort nodes by a combination of lat/lng to create a consistent ordering
+  const nodeIds = Object.keys(graph.nodes);
+  const nodeOrder = nodeIds.map(id => ({
+    id,
+    lat: graph.nodes[id].lat,
+    lng: graph.nodes[id].lng,
+    score: graph.nodes[id].lat * 1000 + graph.nodes[id].lng // Simple ordering
+  })).sort((a, b) => a.score - b.score);
+  
+  const orderMap = new Map<string, number>();
+  nodeOrder.forEach((node, index) => orderMap.set(node.id, index));
+  
+  const adj: Record<NodeId, GraphEdge[]> = {};
+  for (const id in graph.nodes) adj[id] = [];
+  
+  for (const u in graph.adj) {
+    for (const e of graph.adj[u]) {
+      if (!e.directed) {
+        const fromOrder = orderMap.get(e.from) ?? 0;
+        const toOrder = orderMap.get(e.to) ?? 0;
+        
+        // Only add edge from lower order to higher order (ensures DAG)
+        if (fromOrder < toOrder) {
+          adj[e.from].push({ from: e.from, to: e.to, weight: e.weight, directed: true, meta: e.meta });
+        }
+      }
+    }
+  }
+  return adj;
+}
+
+function isDAG(adj: Record<NodeId, GraphEdge[]>): boolean {
+  const indeg: Record<NodeId, number> = {};
+  for (const u in adj) indeg[u] = indeg[u] ?? 0;
+  for (const u in adj) for (const e of adj[u]) indeg[e.to] = (indeg[e.to] ?? 0) + 1;
+  const q: NodeId[] = Object.keys(indeg).filter(k => (indeg[k] ?? 0) === 0);
+  let visited = 0;
+  while (q.length) {
+    const u = q.shift()!; visited++;
+    for (const e of adj[u] ?? []) {
+      indeg[e.to] -= 1; if (indeg[e.to] === 0) q.push(e.to);
+    }
+  }
+  return visited === Object.keys(indeg).length;
+}
+
+function topologicalOrder(adj: Record<NodeId, GraphEdge[]>): NodeId[] | null {
+  const indeg: Record<NodeId, number> = {};
+  for (const u in adj) indeg[u] = indeg[u] ?? 0;
+  for (const u in adj) for (const e of adj[u]) indeg[e.to] = (indeg[e.to] ?? 0) + 1;
+  const q: NodeId[] = Object.keys(indeg).filter(k => (indeg[k] ?? 0) === 0);
+  const order: NodeId[] = [];
+  while (q.length) {
+    const u = q.shift()!; order.push(u);
+    for (const e of adj[u] ?? []) { indeg[e.to] -= 1; if (indeg[e.to] === 0) q.push(e.to); }
+  }
+  if (order.length !== Object.keys(indeg).length) return null;
+  return order;
+}
+
+function longestPathDAG(graph: Graph, start: NodeId, goal: NodeId): { path: NodeId[]; distance: number } {
+  // Prefer existing directed edges; if none or cyclic, derive a DAG orientation from undirected edges
+  let adj = buildDirectedAdjacency(graph);
+  let usable = Object.values(adj).some(a => a.length > 0) && isDAG(adj);
+  if (!usable) {
+    adj = ensureDAGFromUndirected(graph);
+    usable = isDAG(adj);
+  }
+  if (!usable) return { path: [], distance: -Infinity };
+
+  const order = topologicalOrder(adj);
+  if (!order) return { path: [], distance: -Infinity };
+
+  const dist: Record<NodeId, number> = {};
+  const prev: Record<NodeId, NodeId | null> = {};
+  for (const u in adj) { dist[u] = -Infinity; prev[u] = null; }
+  if (!(start in adj) || !(goal in adj)) return { path: [], distance: -Infinity };
+  dist[start] = 0;
+
+  for (const u of order) {
+    if (dist[u] === -Infinity) continue;
+    for (const e of adj[u] ?? []) {
+      const cand = dist[u] + e.weight;
+      if (cand > dist[e.to]) { dist[e.to] = cand; prev[e.to] = u; }
+    }
+  }
+
+  if (dist[goal] === -Infinity) return { path: [], distance: -Infinity };
+  const path: NodeId[] = [];
+  for (let cur: NodeId | null = goal; cur; cur = prev[cur]) path.push(cur);
+  path.reverse();
+  return { path, distance: dist[goal] };
+}
+
 // Component
 export default function App(){
   const [graph,setGraph]=useState<Graph|null>(null);
@@ -113,7 +224,7 @@ export default function App(){
   const [searchResults,setSearchResults]=useState<any[]>([]); // Search results
   const [selectedRoute,setSelectedRoute]=useState<"shortest"|"longest"|null>(null); // Selected route for visualization
   const [speedKmh,setSpeedKmh]=useState(40); const [budget,setBudget]=useState(1500); const [restarts,setRestarts]=useState(8); const [beam,setBeam]=useState(12); const [avoidHighways,setAvoidHighways]=useState(0); const [scenicBias,setScenicBias]=useState(0);
-  const mapCenter=useMemo(()=>{ if(graph && Object.keys(graph.nodes).length){ const first=graph.nodes[Object.keys(graph.nodes)[0]]; return [first.lat,first.lng] as [number,number]; } return [49.2827,-123.1207] as [number,number]; },[graph]);
+  const mapCenter=useMemo(():[number,number]=>{ if(graph && Object.keys(graph.nodes).length){ const first=graph.nodes[Object.keys(graph.nodes)[0]]; return [first.lat,first.lng]; } return [49.2827,-123.1207]; },[graph]);
   // Multi-waypoint routing - only calculate when routesCalculated is true
   const multiWaypointRoute = useMemo(() => {
     if (!graph || waypoints.length < 2 || !routesCalculated) return null;
@@ -138,14 +249,22 @@ export default function App(){
     let totalDistance = 0;
     
     for (let i = 0; i < waypoints.length - 1; i++) {
-      const segment = longestPathHeuristic(graph, waypoints[i], waypoints[i + 1], { 
-        timeBudgetMs: budget, restarts, beamWidth: beam, randomize: true, avoidHighways, scenicBias 
-      });
+      // Prefer exact longest path on a DAG; fallback to heuristic if not available
+      let segment = longestPathDAG(graph, waypoints[i], waypoints[i + 1]);
+      console.log(`DAG longest path from ${waypoints[i]} to ${waypoints[i + 1]}:`, segment);
+      
+      if (segment.distance <= 0) {
+        segment = longestPathHeuristic(graph, waypoints[i], waypoints[i + 1], { 
+          timeBudgetMs: budget, restarts, beamWidth: beam, randomize: true, avoidHighways, scenicBias 
+        });
+        console.log(`Heuristic longest path from ${waypoints[i]} to ${waypoints[i + 1]}:`, segment);
+      }
       if (segment.distance <= 0) return null;
       paths.push(segment);
       totalDistance += segment.distance;
     }
     
+    console.log("Final longest route:", { paths, totalDistance });
     return { paths, totalDistance };
   }, [graph, waypoints, routesCalculated, budget, restarts, beam, avoidHighways, scenicBias]);
 
@@ -196,6 +315,7 @@ export default function App(){
     
     setWaypoints([]);
     setRoutesCalculated(false);
+    setSelectedRoute(null); // add this line
     setToast("All waypoints cleared");
   }
 
@@ -324,13 +444,25 @@ export default function App(){
     
     // Load road data first, then calculate routes
     loadRoadDataAroundWaypoints().then(() => {
-      setRoutesCalculated(true);
-      setToast("Calculating routes...");
-      
-      // Debug: Log the calculation
-      console.log("Calculating routes for waypoints:", waypoints);
-      console.log("Graph nodes:", Object.keys(graph?.nodes || {}));
-      console.log("Graph adj:", graph?.adj);
+      // Add a small delay to ensure graph is updated
+      setTimeout(() => {
+        setRoutesCalculated(true);
+        setSelectedRoute("shortest");
+        setToast("Routes calculated! Click route names to view different paths.");
+        
+        // Debug: Log the calculation
+        console.log("Calculating routes for waypoints:", waypoints);
+        console.log("Graph nodes:", Object.keys(graph?.nodes || {}));
+        console.log("Graph adj:", graph?.adj);
+        
+        // Log route results
+        if (multiWaypointRoute) {
+          console.log("Shortest route:", multiWaypointRoute);
+        }
+        if (multiWaypointLongest) {
+          console.log("Longest route:", multiWaypointLongest);
+        }
+      }, 100);
     });
   }
   function MapClicker(){ 
@@ -375,6 +507,14 @@ export default function App(){
       } 
     }); 
     return null; 
+  }
+
+  function MapCenter() {
+    const map = useMap();
+    useEffect(() => {
+      map.setView(mapCenter, 15);
+    }, [map, mapCenter]);
+    return null;
   }
   return (<div className="w-full h-screen">
     <div className="fixed top-3 left-1/2 -translate-x-1/2 z-[1000] w-[min(880px,94vw)] bg-white rounded-full shadow-lg border border-gray-200 px-4 py-2 flex items-center gap-2">
@@ -510,7 +650,7 @@ export default function App(){
                 onClick={() => setSelectedRoute(selectedRoute === "longest" ? null : "longest")}
                 className={`text-left ${selectedRoute === "longest" ? "text-red-600 font-semibold" : "hover:text-red-600"}`}
               >
-                Longest Route (heuristic)
+                Longest Route (DAG exact + heuristic fallback)
               </button>
               <span className="font-medium">
                 {multiWaypointLongest ? `${metersPretty(multiWaypointLongest.totalDistance)} · ${minutesPretty(kmToEtaMinutes(metersToKm(multiWaypointLongest.totalDistance), speedKmh))}` : "No route found"}
@@ -557,9 +697,8 @@ export default function App(){
         Satellite
       </button>
     </div>
-    <MapContainer center={mapCenter} zoom={15} style={{height:"100vh", width:"100vw"}}>
+    <MapContainer style={{height:"100vh", width:"100vw"}}>
       <TileLayer 
-        attribution={mapType === "map" ? '© OpenStreetMap contributors' : '© Esri — Source: Esri, i-cubed, USDA, USGS, AEX, GeoEye, Getmapping, Aerogrid, IGN, IGP, UPR-EGP, and the GIS User Community'}
         url={mapType === "map" 
           ? "https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png"
           : "https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}"
@@ -590,10 +729,12 @@ export default function App(){
           <CircleMarker 
             key={`waypoint-${id}-${index}`}
             center={[node.lat, node.lng]} 
-            radius={isStart || isEnd ? 10 : 8}
-            color={isStart ? "#22c55e" : isEnd ? "#ef4444" : "#3b82f6"}
-            fillColor={isStart ? "#22c55e" : isEnd ? "#ef4444" : "#3b82f6"}
-            weight={2}
+            pathOptions={{
+              radius: isStart || isEnd ? 10 : 8,
+              color: isStart ? "#22c55e" : isEnd ? "#ef4444" : "#3b82f6",
+              fillColor: isStart ? "#22c55e" : isEnd ? "#ef4444" : "#3b82f6",
+              weight: 2
+            }}
           />
         );
       })}
@@ -603,9 +744,7 @@ export default function App(){
         <Polyline 
           key={`shortest-${index}`}
           positions={segment.path.map(id=>[graph.nodes[id].lat,graph.nodes[id].lng]) as any} 
-          weight={6} 
-          opacity={0.9}
-          color="#22c55e"
+          pathOptions={{weight: 6, opacity: 0.9, color: "#22c55e"}}
         />
       ))}
       
@@ -613,15 +752,13 @@ export default function App(){
         <Polyline 
           key={`longest-${index}`}
           positions={segment.path.map(id=>[graph.nodes[id].lat,graph.nodes[id].lng]) as any} 
-          weight={6} 
-          opacity={0.9}
-          color="#ef4444"
+          pathOptions={{weight: 6, opacity: 0.9, color: "#ef4444"}}
         />
       ))}
       
       {/* Legacy single-point routes (for backward compatibility) */}
-      {graph && shortest && isFinite(shortest.distance) && <Polyline positions={shortest.path.map(id=>[graph.nodes[id].lat,graph.nodes[id].lng]) as any} weight={6} opacity={0.95} color="#22c55e"/>}
-      {graph && longest && longest.distance>0 && <Polyline positions={longest.path.map(id=>[graph.nodes[id].lat,graph.nodes[id].lng]) as any} weight={6} opacity={0.5} color="#ef4444"/>}
+      {graph && shortest && isFinite(shortest.distance) && <Polyline positions={shortest.path.map(id=>[graph.nodes[id].lat,graph.nodes[id].lng]) as any} pathOptions={{weight: 6, opacity: 0.95, color: "#22c55e"}}/>}
+      {graph && longest && longest.distance>0 && <Polyline positions={longest.path.map(id=>[graph.nodes[id].lat,graph.nodes[id].lng]) as any} pathOptions={{weight: 6, opacity: 0.5, color: "#ef4444"}}/>}
       {/* One-way arrows for directed edges */}
       {graph && Object.keys(graph.adj).map(u => (
         graph.adj[u].map((e, idx) => {
@@ -633,12 +770,13 @@ export default function App(){
           const left  = { lat: mid.lat + (-dy*scale) + (dx*scale*0.4), lng: mid.lng + (dx*scale) + (dy*scale*0.4) };
           const right = { lat: mid.lat + (-dy*scale) - (dx*scale*0.4), lng: mid.lng + (dx*scale) - (dy*scale*0.4) };
           return (<React.Fragment key={`arrow-${u}-${idx}`}>
-            <Polyline positions={[[left.lat,left.lng],[mid.lat,mid.lng]] as any} weight={4} opacity={0.7} />
-            <Polyline positions={[[right.lat,right.lng],[mid.lat,mid.lng]] as any} weight={4} opacity={0.7} />
+            <Polyline positions={[[left.lat,left.lng],[mid.lat,mid.lng]] as any} pathOptions={{weight: 4, opacity: 0.7}} />
+            <Polyline positions={[[right.lat,right.lng],[mid.lat,mid.lng]] as any} pathOptions={{weight: 4, opacity: 0.7}} />
           </React.Fragment>);
         })
       ))}
       <MapClicker/>
+      <MapCenter/>
     </MapContainer>
     {toast && <Toast text={toast} onClose={()=>setToast("")}/>}
     <div className="fixed bottom-3 left-1/2 -translate-x-1/2 z-[1000] bg-white rounded-2xl shadow-xl border border-gray-200 px-4 py-2 text-sm flex gap-4 items-center">
