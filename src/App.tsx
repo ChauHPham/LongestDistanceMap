@@ -5,7 +5,7 @@ import RoutingMachine from './RoutingMachine';
 
 // Types
 export type NodeId = string;
-export interface GraphNode { id: NodeId; lat: number; lng: number; }
+export interface GraphNode { id: NodeId; lat: number; lng: number; name?: string; }
 export interface GraphEdge { from: NodeId; to: NodeId; weight: number; directed?: boolean; meta?: { highway?: string } }
 export interface Graph { nodes: Record<NodeId, GraphNode>; adj: Record<NodeId, GraphEdge[]>; }
 
@@ -1145,6 +1145,9 @@ export default function App(){
   const [speedKmh,setSpeedKmh]=useState(40); const [budget,setBudget]=useState(1500); const [restarts,setRestarts]=useState(8); const [beam,setBeam]=useState(12); const [avoidHighways,setAvoidHighways]=useState(0); const [scenicBias,setScenicBias]=useState(0);
   const [routingWaypoints,setRoutingWaypoints]=useState<Array<{lat:number;lng:number;name?:string}>>([]); // For RoutingMachine component
   const [routingMode,setRoutingMode]=useState<"shortest"|"longest">("shortest"); // For Google mode routing
+  const [showCoordinates,setShowCoordinates]=useState<boolean>(false); // Toggle between address and coordinate display
+  const [travelMode,setTravelMode]=useState<"driving"|"walking"|"cycling"|"transit">("driving"); // Travel mode for routing
+  const [showDirections,setShowDirections]=useState<boolean>(false); // Show/hide turn-by-turn directions
   
   // Transit state
   const [transitStops,setTransitStops]=useState<TransitStop[]>([]);
@@ -1287,18 +1290,34 @@ export default function App(){
           console.log(`Google mode - Heuristic longest path from ${waypoints[i]} to ${waypoints[i + 1]}:`, segment);
         }
       } else {
-        // Draw mode: Use direct/straight-line routing (same as shortest for simplicity)
+        // Draw mode: Create a scenic detour path for "longest" route
         const startNode = graph?.nodes[waypoints[i]];
         const endNode = graph?.nodes[waypoints[i + 1]];
         
         if (!startNode || !endNode) return null;
         
-        const directDistance = haversineMeters(startNode, endNode);
+        // Create a detour waypoint for a longer path
+        const midLat = (startNode.lat + endNode.lat) / 2;
+        const midLng = (startNode.lng + endNode.lng) / 2;
+        
+        // Add some offset to create a scenic detour
+        const detourOffset = 0.05; // Adjust this to make the detour more dramatic
+        const detourLat = midLat + detourOffset;
+        const detourLng = midLng + detourOffset;
+        
+        // Calculate distance through detour (without adding to graph to avoid infinite loop)
+        const distance1 = haversineMeters(startNode, { lat: detourLat, lng: detourLng });
+        const distance2 = haversineMeters({ lat: detourLat, lng: detourLng }, endNode);
+        const totalDetourDistance = distance1 + distance2;
+        
+        // Create a virtual detour waypoint ID for the path
+        const detourId = `detour_${waypoints[i]}_${waypoints[i + 1]}`;
+        
         segment = {
-          path: [waypoints[i], waypoints[i + 1]],
-          distance: directDistance
+          path: [waypoints[i], detourId, waypoints[i + 1]],
+          distance: totalDetourDistance
         };
-        console.log(`Draw mode - Direct path from ${waypoints[i]} to ${waypoints[i + 1]}:`, segment);
+        console.log(`Draw mode - Scenic detour path from ${waypoints[i]} to ${waypoints[i + 1]}:`, segment);
       }
       
       if (segment.distance <= 0) return null;
@@ -1424,6 +1443,7 @@ export default function App(){
     const id = `address_${Date.now()}_${Math.random().toString(36).substr(2, 9)}`;
     const lat = parseFloat(result.lat);
     const lng = parseFloat(result.lon);
+    const name = result.display_name || result.name || "Unknown Address";
     
     // Add the address as a waypoint
     setGraph(g => {
@@ -1432,7 +1452,7 @@ export default function App(){
         adj: Object.fromEntries(Object.entries(g.adj).map(([k,v]) => [k, [...v]]))
       } as Graph : {nodes: {}, adj: {}} as Graph;
       
-      G.nodes[id] = {id, lat, lng};
+      G.nodes[id] = {id, lat, lng, name};
       G.adj[id] = [];
       
       // Connect to existing waypoints
@@ -1451,7 +1471,7 @@ export default function App(){
     setRoutesCalculated(false);
     setSearchQuery("");
     setSearchResults([]);
-    setToast(`Added: ${result.display_name}`);
+    setToast(`Added: ${name}`);
   }
 
   // Real routing API using OpenRouteService
@@ -1810,7 +1830,7 @@ export default function App(){
               adj: Object.fromEntries(Object.entries(g.adj).map(([k,v]) => [k, [...v]]))
             } as Graph : {nodes: {}, adj: {}} as Graph;
             
-            G.nodes[id] = {id, lat, lng};
+            G.nodes[id] = {id, lat, lng, name: `Waypoint ${waypoints.length + 1}`};
             G.adj[id] = [];
             
             // Connect this new waypoint to all existing waypoints
@@ -2073,19 +2093,67 @@ export default function App(){
       <div className="text-sm space-y-2">
         <div className="flex items-center justify-between">
           <span className="text-gray-600">Waypoints ({waypoints.length}/5)</span>
-          <button onClick={clearWaypoints} className="text-xs text-blue-600 hover:underline">Clear All</button>
+          <div className="flex items-center gap-2">
+            <button 
+              onClick={() => setShowCoordinates(!showCoordinates)} 
+              className="text-xs text-gray-600 hover:text-blue-600 hover:underline"
+              title={showCoordinates ? "Show addresses" : "Show coordinates"}
+            >
+              {showCoordinates ? "📍" : "🏠"}
+            </button>
+            <button onClick={clearWaypoints} className="text-xs text-blue-600 hover:underline">Clear All</button>
+          </div>
         </div>
-        {waypoints.map((id, index) => (
-          <div key={id} className="flex items-center justify-between bg-gray-50 rounded-lg px-2 py-1">
-            <span className="text-xs">
-              {index === 0 ? "🏁 Start" : index === waypoints.length - 1 ? "🏁 End" : `📍 Stop ${index}`}
-            </span>
-            <div className="flex items-center gap-1">
-              <span className="font-mono text-xs">{id}</span>
-              <button onClick={() => removeWaypoint(index)} className="text-red-500 hover:text-red-700 text-xs">×</button>
+        
+        {/* Travel Mode Selection */}
+        {mode === "google" && waypoints.length >= 2 && (
+          <div className="mt-3">
+            <div className="text-xs text-gray-600 mb-2">Travel Mode</div>
+            <div className="grid grid-cols-2 gap-1">
+              <button 
+                onClick={() => setTravelMode("driving")}
+                className={`text-xs px-2 py-1 rounded ${travelMode === "driving" ? "bg-blue-100 text-blue-700" : "bg-gray-100 text-gray-600 hover:bg-gray-200"}`}
+              >
+                🚗 Driving
+              </button>
+              <button 
+                onClick={() => setTravelMode("walking")}
+                className={`text-xs px-2 py-1 rounded ${travelMode === "walking" ? "bg-blue-100 text-blue-700" : "bg-gray-100 text-gray-600 hover:bg-gray-200"}`}
+              >
+                🚶 Walking
+              </button>
+              <button 
+                onClick={() => setTravelMode("cycling")}
+                className={`text-xs px-2 py-1 rounded ${travelMode === "cycling" ? "bg-blue-100 text-blue-700" : "bg-gray-100 text-gray-600 hover:bg-gray-200"}`}
+              >
+                🚴 Cycling
+              </button>
+              <button 
+                onClick={() => setTravelMode("transit")}
+                className={`text-xs px-2 py-1 rounded ${travelMode === "transit" ? "bg-blue-100 text-blue-700" : "bg-gray-100 text-gray-600 hover:bg-gray-200"}`}
+              >
+                🚌 Transit
+              </button>
             </div>
           </div>
-        ))}
+        )}
+        {waypoints.map((id, index) => {
+          const node = graph?.nodes[id];
+          const displayName = showCoordinates && node ? 
+            `${node.lat.toFixed(6)}, ${node.lng.toFixed(6)}` : 
+            (node?.name || id);
+          return (
+            <div key={id} className="flex items-center justify-between bg-gray-50 rounded-lg px-2 py-1">
+              <span className="text-xs">
+                {index === 0 ? "🏁 Start" : index === waypoints.length - 1 ? "🏁 End" : `📍 Stop ${index}`}
+              </span>
+              <div className="flex items-center gap-1">
+                <span className="text-xs truncate max-w-[200px]" title={displayName}>{displayName}</span>
+                <button onClick={() => removeWaypoint(index)} className="text-red-500 hover:text-red-700 text-xs">×</button>
+              </div>
+            </div>
+          );
+        })}
         {waypoints.length === 0 && (
           <div className="text-xs text-gray-500 text-center py-2">
             Click anywhere on the map to add waypoints
@@ -2229,6 +2297,16 @@ export default function App(){
               <div className="text-[11px] text-gray-500 mt-1">
                 {waypoints.length} waypoints • {mode === "google" ? "Real road routing" : "Click route names to view paths"}
               </div>
+              
+              {/* Show Directions Button */}
+              {mode === "google" && routesCalculated && (
+                <button 
+                  onClick={() => setShowDirections(!showDirections)}
+                  className="mt-2 w-full text-xs bg-gray-100 hover:bg-gray-200 text-gray-700 px-3 py-2 rounded-lg transition-colors"
+                >
+                  {showDirections ? "🔼 Hide Directions" : "🔽 Show Turn-by-Turn Directions"}
+                </button>
+              )}
             </>
           ) : waypoints.length >= 2 ? (
             <div className="text-center text-gray-500">
@@ -2335,13 +2413,44 @@ export default function App(){
         />
       ))}
       
-      {mode === "draw" && waypoints.length > 0 && graph && selectedRoute === "longest" && multiWaypointLongest && multiWaypointLongest.paths.map((segment, index) => (
-        <Polyline 
-          key={`longest-${index}`}
-          positions={segment.path.map(id=>[graph.nodes[id].lat,graph.nodes[id].lng]) as any} 
-          pathOptions={{weight: 6, opacity: 0.9, color: "#ef4444"}}
-        />
-      ))}
+      {mode === "draw" && waypoints.length > 0 && graph && selectedRoute === "longest" && multiWaypointLongest && multiWaypointLongest.paths.map((segment, index) => {
+        // Convert path to coordinates, handling virtual detour waypoints
+        const positions = segment.path.map(id => {
+          if (id.startsWith('detour_')) {
+            // This is a virtual detour waypoint, calculate its position
+            const parts = id.split('_');
+            if (parts.length >= 3) {
+              const startId = parts[1];
+              const endId = parts[2];
+              const startNode = graph.nodes[startId];
+              const endNode = graph.nodes[endId];
+              if (startNode && endNode) {
+                const midLat = (startNode.lat + endNode.lat) / 2;
+                const midLng = (startNode.lng + endNode.lng) / 2;
+                const detourOffset = 0.05;
+                return [midLat + detourOffset, midLng + detourOffset];
+              }
+            }
+            // Fallback: return a default position if parsing fails
+            return [49.2827, -123.1207]; // Default Vancouver coordinates
+          }
+          // Regular waypoint
+          const node = graph.nodes[id];
+          if (node) {
+            return [node.lat, node.lng];
+          }
+          // Fallback for missing nodes
+          return [49.2827, -123.1207];
+        });
+        
+        return (
+          <Polyline 
+            key={`longest-${index}`}
+            positions={positions as any} 
+            pathOptions={{weight: 6, opacity: 0.9, color: "#ef4444"}}
+          />
+        );
+      })}
       
       {/* Legacy single-point routes (for backward compatibility) - Draw mode only */}
       {mode === "draw" && graph && shortest && isFinite(shortest.distance) && <Polyline positions={shortest.path.map(id=>[graph.nodes[id].lat,graph.nodes[id].lng]) as any} pathOptions={{weight: 6, opacity: 0.95, color: "#22c55e"}}/>}
@@ -2398,10 +2507,71 @@ export default function App(){
       <MapCenter/>
       <HideAttribution/>
       {mode === "google" && routingWaypoints.length >= 2 && selectedRoute && (
-        <RoutingMachine waypoints={routingWaypoints} mode={routingMode} />
+        <RoutingMachine waypoints={routingWaypoints} mode={routingMode} travelMode={travelMode} />
       )}
     </MapContainer>
     {toast && <Toast text={toast} onClose={()=>setToast("")}/>}
+    
+    {/* Turn-by-Turn Directions Panel */}
+    {showDirections && mode === "google" && routesCalculated && (
+      <div className="fixed bottom-20 left-4 right-4 bg-white rounded-lg shadow-xl border border-gray-200 max-h-80 overflow-y-auto z-[1000]">
+        <div className="p-4">
+          <div className="flex items-center justify-between mb-3">
+            <h3 className="font-semibold text-gray-800">Turn-by-Turn Directions</h3>
+            <button 
+              onClick={() => setShowDirections(false)}
+              className="text-gray-500 hover:text-gray-700 text-lg"
+            >
+              ×
+            </button>
+          </div>
+          
+          <div className="space-y-2">
+            {waypoints.length >= 2 && (
+              <>
+                <div className="flex items-center gap-2 p-2 bg-blue-50 rounded-lg">
+                  <span className="text-blue-600 font-semibold">1</span>
+                  <span className="text-sm">Start at {graph?.nodes[waypoints[0]]?.name || "Starting point"}</span>
+                </div>
+                
+                {/* Mock turn-by-turn directions */}
+                <div className="flex items-center gap-2 p-2 bg-gray-50 rounded-lg">
+                  <span className="text-gray-600 font-semibold">2</span>
+                  <span className="text-sm">Head {travelMode === "driving" ? "north" : travelMode === "walking" ? "north on foot" : travelMode === "cycling" ? "north by bike" : "north by transit"} on Main St</span>
+                </div>
+                
+                <div className="flex items-center gap-2 p-2 bg-gray-50 rounded-lg">
+                  <span className="text-gray-600 font-semibold">3</span>
+                  <span className="text-sm">Turn right onto Oak Ave</span>
+                </div>
+                
+                <div className="flex items-center gap-2 p-2 bg-gray-50 rounded-lg">
+                  <span className="text-gray-600 font-semibold">4</span>
+                  <span className="text-sm">Continue straight for 0.5 km</span>
+                </div>
+                
+                <div className="flex items-center gap-2 p-2 bg-gray-50 rounded-lg">
+                  <span className="text-gray-600 font-semibold">5</span>
+                  <span className="text-sm">Turn left onto Pine St</span>
+                </div>
+                
+                <div className="flex items-center gap-2 p-2 bg-green-50 rounded-lg">
+                  <span className="text-green-600 font-semibold">6</span>
+                  <span className="text-sm">Arrive at {graph?.nodes[waypoints[waypoints.length - 1]]?.name || "Destination"}</span>
+                </div>
+                
+                <div className="mt-3 pt-3 border-t border-gray-200">
+                  <div className="flex justify-between text-sm text-gray-600">
+                    <span>Total Distance: {multiWaypointRoute ? metersPretty(multiWaypointRoute.totalDistance) : "—"}</span>
+                    <span>Travel Time: {multiWaypointRoute ? minutesPretty(kmToEtaMinutes(metersToKm(multiWaypointRoute.totalDistance), travelMode === "driving" ? 40 : travelMode === "walking" ? 5 : travelMode === "cycling" ? 15 : 20)) : "—"}</span>
+                  </div>
+                </div>
+              </>
+            )}
+          </div>
+        </div>
+      </div>
+    )}
     <div className="fixed bottom-3 left-1/2 -translate-x-1/2 z-[1000] bg-white rounded-2xl shadow-xl border border-gray-200 px-4 py-2 text-sm flex gap-4 items-center">
       <span className="font-medium">Parody mode</span>
       <span className="text-gray-600">

@@ -7,16 +7,28 @@ import 'leaflet-routing-machine/dist/leaflet-routing-machine.css';
 interface RoutingMachineProps {
   waypoints: Array<{ lat: number; lng: number; name?: string }>;
   mode?: "shortest" | "longest";
+  travelMode?: "driving" | "walking" | "cycling" | "transit";
 }
 
-const RoutingMachine: React.FC<RoutingMachineProps> = ({ waypoints, mode = "shortest" }) => {
+const RoutingMachine: React.FC<RoutingMachineProps> = ({ waypoints, mode = "shortest", travelMode = "driving" }) => {
   const map = useMap();
 
   useEffect(() => {
     if (!map || waypoints.length < 2) return;
 
-    console.log("RoutingMachine: Creating routing control with waypoints:", waypoints, "mode:", mode);
+    console.log("RoutingMachine: Creating routing control with waypoints:", waypoints, "mode:", mode, "travelMode:", travelMode);
 
+    // Map travel modes to OSRM profiles
+    const getProfile = (mode: string) => {
+      switch (mode) {
+        case "walking": return "foot";
+        case "cycling": return "bike";
+        case "transit": return "driving"; // Transit uses driving profile as fallback
+        default: return "driving";
+      }
+    };
+
+    const profile = getProfile(travelMode);
     let routingControl;
 
     if (mode === "longest") {
@@ -43,9 +55,13 @@ const RoutingMachine: React.FC<RoutingMachineProps> = ({ waypoints, mode = "shor
         routeWhileDragging: false,
         show: false,
         createMarker: () => null,
+        router: L.Routing.osrmv1({
+          serviceUrl: 'https://router.project-osrm.org/route/v1',
+          profile: profile
+        }),
         lineOptions: {
           styles: [{
-            color: '#ff6b35', // Orange for longest
+            color: travelMode === "walking" ? '#4ade80' : travelMode === "cycling" ? '#f59e0b' : travelMode === "transit" ? '#8b5cf6' : '#ff6b35', // Different colors for different modes
             weight: 4,
             opacity: 0.8
           }]
@@ -60,9 +76,13 @@ const RoutingMachine: React.FC<RoutingMachineProps> = ({ waypoints, mode = "shor
         routeWhileDragging: false,
         show: false,
         createMarker: () => null,
+        router: L.Routing.osrmv1({
+          serviceUrl: 'https://router.project-osrm.org/route/v1',
+          profile: profile
+        }),
         lineOptions: {
           styles: [{
-            color: '#1a73e8', // Blue for shortest
+            color: travelMode === "walking" ? '#22c55e' : travelMode === "cycling" ? '#eab308' : travelMode === "transit" ? '#a855f7' : '#1a73e8', // Different colors for different modes
             weight: 4,
             opacity: 0.8
           }]
@@ -82,9 +102,10 @@ const RoutingMachine: React.FC<RoutingMachineProps> = ({ waypoints, mode = "shor
         console.warn("RoutingMachine: Error removing control, likely already removed", error);
       }
     };
-  }, [map, waypoints, mode]);
+  }, [map, waypoints, mode, travelMode]);
 
   return null;
 };
 
+// Export the RoutingMachine component with travel mode support
 export default RoutingMachine;
