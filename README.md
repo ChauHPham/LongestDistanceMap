@@ -3,7 +3,8 @@
 A React application that compares shortest vs longest paths on road networks using OpenStreetMap data. Perfect for finding the most scenic routes or avoiding highways!
 
 <img width="3824" height="1960" alt="parodymaps" src="https://github.com/user-attachments/assets/e12948a8-25e0-4a1d-94e9-a832d377f520" />
-![Uploading parodymaps2.png…]()
+<img width="3822" height="1956" alt="parodymaps2" src="https://github.com/user-attachments/assets/24253cab-6cdb-4983-ab85-a69fa3cd6ec1" />
+
 
 
 ## Features
